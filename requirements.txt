@@ -1,0 +1,9 @@
+streamlit>=1.50.0
+httpx>=0.27.0
+pydantic>=2.7.0
+python-dotenv>=1.0.0
+pandas>=2.2.0
+plotly>=5.22.0
+networkx>=3.3
+google-genai>=1.0.0
+pytest>=8.0.0
