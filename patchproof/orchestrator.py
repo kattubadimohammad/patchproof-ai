@@ -32,6 +32,7 @@ from patchproof.remediation import (
     compute_remediations,
     extract_affected_intervals,
     generate_unified_diff,
+    parse_ver_tuple,
     pick_minimal_fixed_version,
 )
 from patchproof.self_healing import (
@@ -131,6 +132,211 @@ def _extract_github_owner_repo(reg_data: dict[str, Any]) -> tuple[str, str] | No
             if owner.lower() not in ("sponsors", "topics"):
                 return owner, repo
     return None
+
+
+_BASE_HN_KEYWORDS = ("cve", "security", "vulnerability", "exploit")
+
+
+def _build_hn_keywords(findings: list[VulnerabilityFinding], ecosystem: Ecosystem, *, limit: int = 12) -> list[str]:
+    """Generate dynamic HN keywords combining top vulnerable packages/CVEs with core security terms."""
+    kws: list[str] = []
+    seen: set[str] = set()
+
+    def _add(term: str) -> None:
+        t = term.strip().lower()
+        if len(t) >= 3 and t not in seen and len(kws) < limit:
+            seen.add(t)
+            kws.append(t)
+
+    # Prioritize CVEs & packages from top-ranked findings first
+    for f in findings[:6]:
+        if f.cve_ids:
+            _add(f.cve_ids[0])
+        _add(f.package_name)
+    for base in _BASE_HN_KEYWORDS:
+        _add(base)
+    _add("python" if ecosystem == "PyPI" else "npm")
+    return kws
+
+
+def _attach_hn_pulse_matches(
+    matches: list[dict[str, Any]],
+    findings: list[VulnerabilityFinding],
+    ecosystem: Ecosystem,
+) -> list[dict[str, Any]]:
+    """Classify HN pulse matches as specific (package/CVE) vs ecosystem chatter.
+
+    Only specific package/CVE matches are attached to corresponding VulnerabilityFinding
+    records, with strict URL deduplication.
+    """
+    pkg_terms: dict[str, list[VulnerabilityFinding]] = {}
+    cve_terms: dict[str, list[VulnerabilityFinding]] = {}
+    for f in findings:
+        pk = f.package_name.lower()
+        if len(pk) >= 3:
+            pkg_terms.setdefault(pk, []).append(f)
+        for c in f.cve_ids:
+            cve_terms.setdefault(c.lower(), []).append(f)
+
+    eco_terms = set(_BASE_HN_KEYWORDS) | {"python", "pypi", "npm", "node", "nodejs", "openssl"}
+    annotated: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+
+    for raw in matches:
+        if not isinstance(raw, dict):
+            continue
+        title = str(raw.get("title") or "").strip()
+        url = str(raw.get("url") or "").strip()
+        if not title or not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        low_title = title.lower()
+
+        matched_specific: list[str] = []
+        matched_findings: list[VulnerabilityFinding] = []
+        for cve_low, f_list in cve_terms.items():
+            if cve_low in low_title:
+                matched_specific.append(cve_low.upper())
+                matched_findings.extend(f_list)
+        for pkg_low, f_list in pkg_terms.items():
+            if re.search(rf"(?<![a-z0-9]){re.escape(pkg_low)}(?![a-z0-9])", low_title):
+                matched_specific.append(pkg_low)
+                matched_findings.extend(f_list)
+
+        matched_eco = [t for t in sorted(eco_terms) if re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", low_title)]
+        scope = "specific" if matched_specific else "ecosystem"
+        if scope == "specific":
+            for mf in matched_findings:
+                if url not in mf.hn_top_urls:
+                    mf.hn_top_urls.append(url)
+                mf.hn_mentions = len(mf.hn_top_urls)
+                if "hackernews_produck_mcp" not in mf.sources_used:
+                    mf.sources_used.append("hackernews_produck_mcp")
+
+        annotated.append(
+            {
+                "id": raw.get("id"),
+                "title": title,
+                "url": url,
+                "score": int(raw.get("score") or 0),
+                "match_scope": scope,
+                "matched_terms": sorted(set(matched_specific if matched_specific else matched_eco)),
+            }
+        )
+    return annotated
+
+
+def _extract_transitive_candidates(
+    dependencies: list[DependencyItem],
+    raw_graphs: dict[str, dict[str, Any]],
+    *,
+    max_transitive: int = 12,
+) -> tuple[list[dict[str, Any]], int]:
+    """Extract unique, concrete-versioned transitive dependencies from deps.dev graphs.
+
+    Excludes direct dependencies, prioritizes shared transitive packages pulled by
+    multiple direct parents, and caps strictly at max_transitive.
+    Returns (selected_candidates, total_unique_discovered).
+    """
+    direct_names = set()
+    eco_by_direct: dict[str, Ecosystem] = {}
+    for d in dependencies:
+        canon_low = (d.canonical_name or d.name).lower()
+        direct_names.add(d.name.lower())
+        direct_names.add(canon_low)
+        eco_by_direct[canon_low] = d.ecosystem
+        eco_by_direct[d.name.lower()] = d.ecosystem
+
+    # Map package_low -> { package, ecosystem, version, parents: set[str] }
+    found: dict[str, dict[str, Any]] = {}
+    for parent_key, gdata in raw_graphs.items():
+        if not isinstance(gdata, dict):
+            continue
+        eco: Ecosystem = eco_by_direct.get(parent_key, dependencies[0].ecosystem if dependencies else "PyPI")
+        for node in gdata.get("nodes", []) or []:
+            if not isinstance(node, dict):
+                continue
+            vk = node.get("versionKey") or {}
+            n_name = str(vk.get("name") or "").strip()
+            n_ver = str(vk.get("version") or "").strip()
+            if not n_name or not n_ver:
+                continue
+            n_low = n_name.lower()
+            if n_low in direct_names:
+                continue
+            # Require concrete parseable version to avoid false positives on ranges
+            if parse_ver_tuple(n_ver) is None:
+                continue
+            entry = found.get(n_low)
+            if entry is None:
+                found[n_low] = {
+                    "package": n_name,
+                    "ecosystem": eco,
+                    "version": n_ver,
+                    "parents": {parent_key},
+                }
+            else:
+                entry["parents"].add(parent_key)
+
+    total_discovered = len(found)
+    ranked = sorted(
+        found.values(),
+        key=lambda x: (-len(x["parents"]), x["package"].lower()),
+    )
+    selected = [
+        {
+            "package": x["package"],
+            "ecosystem": x["ecosystem"],
+            "version": x["version"],
+            "pulled_in_by": sorted(x["parents"]),
+        }
+        for x in ranked[:max_transitive]
+    ]
+    return selected, total_discovered
+
+
+def _dedupe_findings(findings: list[VulnerabilityFinding]) -> list[VulnerabilityFinding]:
+    """Deduplicate OSV advisories aliasing the same CVE per package while preserving direct scope."""
+    merged_map: dict[tuple[str, str], VulnerabilityFinding] = {}
+    sev_rank = {"CRITICAL": 4, "HIGH": 3, "MODERATE": 2, "MEDIUM": 2, "LOW": 1, "UNKNOWN": 0}
+    for f in findings:
+        canon_id = f.cve_ids[0] if f.cve_ids else f.osv_id
+        mkey = (canon_id, f.package_name.lower())
+        if mkey not in merged_map:
+            merged_map[mkey] = f
+            continue
+        existing = merged_map[mkey]
+        # Never downgrade a direct finding to transitive
+        if f.dependency_scope == "direct":
+            existing.dependency_scope = "direct"
+        if f.pulled_in_by:
+            existing.pulled_in_by = sorted(set(existing.pulled_in_by + f.pulled_in_by))
+        existing.aliases = sorted(set(existing.aliases + f.aliases + [f.osv_id]))
+        existing.cve_ids = sorted(set(existing.cve_ids + f.cve_ids))
+        existing.fixed_versions = sorted(set(existing.fixed_versions + f.fixed_versions))
+        seen_ivs = {str(sorted(iv.items())) for iv in existing.affected_ranges}
+        for iv in f.affected_ranges:
+            sig = str(sorted(iv.items()))
+            if sig not in seen_ivs:
+                existing.affected_ranges.append(iv)
+                seen_ivs.add(sig)
+        existing.references = list(dict.fromkeys(existing.references + f.references))[:6]
+        existing.sources_used = list(dict.fromkeys(existing.sources_used + f.sources_used))
+        if (f.cvss_score or 0.0) > (existing.cvss_score or 0.0):
+            existing.cvss_score = f.cvss_score
+        if sev_rank.get(f.severity_label, 0) > sev_rank.get(existing.severity_label, 0):
+            existing.severity_label = f.severity_label
+        if not existing.summary and f.summary:
+            existing.summary = f.summary
+        if existing.fixed_versions or existing.affected_ranges:
+            mf, bt = pick_minimal_fixed_version(
+                existing.installed_version,
+                existing.fixed_versions,
+                intervals=existing.affected_ranges,
+            )
+            existing.minimal_safe_version = mf
+            existing.bump_type = bt
+    return list(merged_map.values())
 
 
 def _safe_progress(cb: ProgressFn | None, msg: str, frac: float) -> None:
@@ -436,7 +642,16 @@ def run_patchproof(
         raw_findings: list[VulnerabilityFinding] = []
         seen_osv_keys: set[tuple[str, str]] = set()
 
-        def _append_osv_vulns(pkg_label: str, eco: Ecosystem, inst_ver: str | None, vulns: list[dict[str, Any]], source_tag: str) -> int:
+        def _append_osv_vulns(
+            pkg_label: str,
+            eco: Ecosystem,
+            inst_ver: str | None,
+            vulns: list[dict[str, Any]],
+            source_tag: str,
+            *,
+            dependency_scope: str = "direct",
+            pulled_in_by: list[str] | None = None,
+        ) -> int:
             added = 0
             for v in vulns:
                 if not isinstance(v, dict):
@@ -475,6 +690,8 @@ def run_patchproof(
                         latest_version=latest_versions.get(pkg_label.lower()),
                         references=refs,
                         sources_used=[source_tag],
+                        dependency_scope="transitive" if dependency_scope == "transitive" else "direct",
+                        pulled_in_by=list(pulled_in_by or []),
                     )
                 )
                 added += 1
@@ -616,44 +833,8 @@ def run_patchproof(
                         eco_guess = "npm"
                 _append_osv_vulns(pkg_guess, eco_guess, None, [vdata], "osv_direct")
 
-        # ── Step 6b: Deduplicate OSV advisories aliasing the same CVE per package ──
-        merged_map: dict[tuple[str, str], VulnerabilityFinding] = {}
-        sev_rank = {"CRITICAL": 4, "HIGH": 3, "MODERATE": 2, "MEDIUM": 2, "LOW": 1, "UNKNOWN": 0}
-        for f in raw_findings:
-            canon_id = f.cve_ids[0] if f.cve_ids else f.osv_id
-            mkey = (canon_id, f.package_name.lower())
-            if mkey not in merged_map:
-                merged_map[mkey] = f
-                continue
-            existing = merged_map[mkey]
-            # Merge aliases, CVEs, fixed versions, refs, sources; keep richest severity & summary
-            existing.aliases = sorted(set(existing.aliases + f.aliases + [f.osv_id]))
-            existing.cve_ids = sorted(set(existing.cve_ids + f.cve_ids))
-            existing.fixed_versions = sorted(set(existing.fixed_versions + f.fixed_versions))
-            # Merge affected_ranges without duplicating identical interval dicts
-            seen_ivs = {str(sorted(iv.items())) for iv in existing.affected_ranges}
-            for iv in f.affected_ranges:
-                sig = str(sorted(iv.items()))
-                if sig not in seen_ivs:
-                    existing.affected_ranges.append(iv)
-                    seen_ivs.add(sig)
-            existing.references = list(dict.fromkeys(existing.references + f.references))[:6]
-            existing.sources_used = list(dict.fromkeys(existing.sources_used + f.sources_used))
-            if (f.cvss_score or 0.0) > (existing.cvss_score or 0.0):
-                existing.cvss_score = f.cvss_score
-            if sev_rank.get(f.severity_label, 0) > sev_rank.get(existing.severity_label, 0):
-                existing.severity_label = f.severity_label
-            if not existing.summary and f.summary:
-                existing.summary = f.summary
-            if existing.fixed_versions or existing.affected_ranges:
-                mf, bt = pick_minimal_fixed_version(
-                    existing.installed_version,
-                    existing.fixed_versions,
-                    intervals=existing.affected_ranges,
-                )
-                existing.minimal_safe_version = mf
-                existing.bump_type = bt
-        raw_findings = list(merged_map.values())
+        # ── Step 6b: Deduplicate direct OSV advisories aliasing the same CVE per package ──
+        raw_findings = _dedupe_findings(raw_findings)
 
         # ── Step 7: Live Exploitability Verification (CISA KEV + FIRST EPSS) ─
         _safe_progress(progress_cb, "Cross-checking CISA KEV active exploits & FIRST EPSS probabilities...", 0.66)
@@ -661,29 +842,34 @@ def run_patchproof(
         report.kev_catalog_date = kev_date
         report.kev_total_entries = kev_count
 
+        enriched_cves: set[str] = set()
         all_cves = sorted({c for f in raw_findings for c in f.cve_ids} | set(direct_cves))
         epss_map = enrichers.fetch_epss_batch(all_cves)
+        enriched_cves.update(all_cves)
 
-        for finding in raw_findings:
-            for cve in finding.cve_ids:
-                kev = kev_map.get(cve)
-                if kev:
-                    finding.in_cisa_kev = True
-                    finding.kev_date_added = kev.get("dateAdded")
-                    finding.kev_due_date = kev.get("dueDate")
-                    finding.kev_ransomware_use = kev.get("knownRansomwareCampaignUse")
-                    if "cisa_kev" not in finding.sources_used:
-                        finding.sources_used.append("cisa_kev")
-                ep = epss_map.get(cve)
-                if ep:
-                    if finding.epss_score is None or ep["epss"] > finding.epss_score:
-                        finding.epss_score = ep["epss"]
-                        finding.epss_percentile = ep["percentile"]
-                    if "first_epss" not in finding.sources_used:
-                        finding.sources_used.append("first_epss")
+        def _apply_kev_epss(target_findings: list[VulnerabilityFinding]) -> None:
+            for finding in target_findings:
+                for cve in finding.cve_ids:
+                    kev = kev_map.get(cve)
+                    if kev:
+                        finding.in_cisa_kev = True
+                        finding.kev_date_added = kev.get("dateAdded")
+                        finding.kev_due_date = kev.get("dueDate")
+                        finding.kev_ransomware_use = kev.get("knownRansomwareCampaignUse")
+                        if "cisa_kev" not in finding.sources_used:
+                            finding.sources_used.append("cisa_kev")
+                    ep = epss_map.get(cve)
+                    if ep:
+                        if finding.epss_score is None or ep["epss"] > finding.epss_score:
+                            finding.epss_score = ep["epss"]
+                            finding.epss_percentile = ep["percentile"]
+                        if "first_epss" not in finding.sources_used:
+                            finding.sources_used.append("first_epss")
 
-        # ── Step 8: Live Dependency Blast-Radius Graph (deps.dev v3 + NetworkX) ─
-        _safe_progress(progress_cb, "Mapping transitive blast-radius graph via deps.dev v3...", 0.78)
+        _apply_kev_epss(raw_findings)
+
+        # ── Step 8: deps.dev Graph + Bounded Transitive OSV Scan (max 12, shared first) ─
+        _safe_progress(progress_cb, "Mapping deps.dev graph & scanning top transitive dependencies...", 0.78)
         raw_graphs: dict[str, dict[str, Any]] = {}
         for dep in report.dependencies[:10]:
             pkg_label = dep.canonical_name or dep.name
@@ -693,6 +879,70 @@ def run_patchproof(
             gdata = enrichers.fetch_deps_dev_graph(pkg_label, dep.ecosystem, ver)
             raw_graphs[pkg_label.lower()] = gdata
 
+        trans_candidates, trans_total = _extract_transitive_candidates(
+            report.dependencies, raw_graphs, max_transitive=report.transitive_scan_cap
+        )
+        report.transitive_total_discovered = trans_total
+        report.transitive_scanned_count = len(trans_candidates)
+
+        if trans_candidates:
+            trans_parents = {c["package"].lower(): c["pulled_in_by"] for c in trans_candidates}
+            trans_handled_mcp = False
+            if connected:
+                try:
+                    t_queries = [
+                        {"package": c["package"], "ecosystem": c["ecosystem"], "version": c["version"]}
+                        for c in trans_candidates
+                    ]
+                    t_results, t_samples = produck.execute_osv_batch(
+                        t_queries, route_id=discovered_osv_route_id, chunk_size=6
+                    )
+                    for s in t_samples:
+                        s["label"] = f"transitive_{s['label']}"
+                    report.produck_execute_samples.extend(t_samples)
+                    for item in t_results:
+                        if not isinstance(item, dict) or int(item.get("status") or 0) != 200:
+                            continue
+                        pkg_l = str(item.get("package") or "")
+                        eco_l: Ecosystem = "npm" if item.get("ecosystem") == "npm" else "PyPI"
+                        ver_l = item.get("version")
+                        if item.get("body_truncated"):
+                            report.warnings.append(
+                                f"Produck MCP truncated transitive OSV response for '{pkg_l}' (body_truncated=true)."
+                            )
+                        _append_osv_vulns(
+                            pkg_l, eco_l, ver_l, item.get("vulns") or [], "osv_produck_mcp",
+                            dependency_scope="transitive",
+                            pulled_in_by=trans_parents.get(pkg_l.lower(), []),
+                        )
+                    trans_handled_mcp = len(t_results) > 0
+                except Exception as exc:
+                    report.warnings.append(
+                        f"Produck MCP transitive OSV batch failed ({exc}); fell back to direct_public_api."
+                    )
+            if not trans_handled_mcp:
+                for c in trans_candidates:
+                    t_st, t_data = enrichers.osv_query(c["package"], c["ecosystem"], c["version"])
+                    if t_st == 200 and isinstance(t_data, dict):
+                        _append_osv_vulns(
+                            c["package"], c["ecosystem"], c["version"], t_data.get("vulns") or [],
+                            "osv_direct_fallback" if connected else "osv_direct",
+                            dependency_scope="transitive",
+                            pulled_in_by=c["pulled_in_by"],
+                        )
+
+            raw_findings = _dedupe_findings(raw_findings)
+            # Run EPSS only for newly discovered transitive CVEs (KEV already cached in memory!)
+            new_trans_cves = sorted({c for f in raw_findings for c in f.cve_ids} - enriched_cves)
+            if new_trans_cves:
+                new_epss = enrichers.fetch_epss_batch(new_trans_cves)
+                epss_map.update(new_epss)
+                enriched_cves.update(new_trans_cves)
+            _apply_kev_epss(raw_findings)
+
+        report.transitive_findings_count = sum(1 for f in raw_findings if f.dependency_scope == "transitive")
+
+        # Build blast-radius graph ONCE with combined direct + transitive findings
         nodes, edges = build_blast_radius(report.dependencies, raw_graphs, raw_findings)
         report.graph_nodes = nodes
         report.graph_edges = edges
@@ -729,8 +979,14 @@ def run_patchproof(
         # ── Step 9b: Multi-Provider Produck MCP Code Mode (HN pulse + GitHub release check w/ 403 recovery) ─
         if connected and enable_hn:
             try:
-                kws = ["cve", "security", "vulnerability", "exploit", "pillow", "openssl", "python", "npm"]
-                _, hn_meta = produck.execute_hackernews_security_pulse(kws, sample_size=6)
+                kws = _build_hn_keywords(raw_findings, report.ecosystem, limit=12)
+                hn_matches, hn_meta = produck.execute_hackernews_security_pulse(kws, sample_size=8)
+                annotated_hn = _attach_hn_pulse_matches(hn_matches, raw_findings, report.ecosystem)
+                report.hn_security_pulse = annotated_hn
+                specific_ct = sum(1 for item in annotated_hn if item["match_scope"] == "specific")
+                if hn_meta.get("items") and isinstance(hn_meta["items"], list):
+                    hn_meta["items"][0]["specific_matches"] = specific_ct
+                    hn_meta["items"][0]["keywords"] = kws[:8]
                 report.produck_execute_samples.append(hn_meta)
             except Exception as exc:
                 report.warnings.append(f"Produck MCP Hacker News pulse skipped: {exc}")
@@ -886,7 +1142,8 @@ def run_patchproof(
 
         # ── Step 11: Executive Brief (optional Gemini/Groq, zero hallucination) ─
         brief, brief_provider = generate_executive_brief(
-            cfg, ledger, report.findings, report.remediations, len(report.healing_events)
+            cfg, ledger, report.findings, report.remediations, len(report.healing_events),
+            hn_security_pulse=report.hn_security_pulse,
         )
         report.executive_brief = brief
         report.brief_provider = brief_provider

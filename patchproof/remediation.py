@@ -214,9 +214,15 @@ def compute_remediations(
     *,
     registry_releases: dict[str, list[str]] | None = None,
 ) -> list[RemediationAction]:
-    """Solve for the minimum registry-verified version resolving ALL fixable advisories per package."""
+    """Solve for the minimum registry-verified version resolving ALL fixable advisories per DIRECT package.
+
+    Transitive-only findings are intentionally excluded from direct manifest edits so
+    PatchProof never invents patch lines for packages absent from the user's manifest.
+    """
     by_pkg: dict[str, list[VulnerabilityFinding]] = defaultdict(list)
     for f in findings:
+        if getattr(f, "dependency_scope", "direct") != "direct":
+            continue
         by_pkg[f.package_name.lower()].append(f)
 
     dep_map = {(d.canonical_name or d.name).lower(): d for d in dependencies}

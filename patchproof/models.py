@@ -84,6 +84,8 @@ class VulnerabilityFinding(BaseModel):
     references: list[str] = Field(default_factory=list)
     sources_used: list[str] = Field(default_factory=list)
     evidence_note: str = ""
+    dependency_scope: Literal["direct", "transitive"] = "direct"
+    pulled_in_by: list[str] = Field(default_factory=list)
 
 
 class RemediationAction(BaseModel):
@@ -150,6 +152,11 @@ class RunReport(BaseModel):
     produck_route_count_available: int = 0
     produck_services_total: int = 0
     produck_execute_samples: list[dict[str, Any]] = Field(default_factory=list)
+    hn_security_pulse: list[dict[str, Any]] = Field(default_factory=list)
+    transitive_total_discovered: int = 0
+    transitive_scanned_count: int = 0
+    transitive_findings_count: int = 0
+    transitive_scan_cap: int = 12
     produck_mcp_calls: int = 0
     direct_api_calls: int = 0
     dependencies: list[DependencyItem] = Field(default_factory=list)

@@ -90,11 +90,22 @@ st.markdown(
         gap: 0.7rem;
         margin-bottom: 1rem;
     }
+    @media (max-width: 1100px) {
+        .pp-kpi-grid {
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+        }
+    }
+    @media (max-width: 720px) {
+        .pp-kpi-grid {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+    }
     .pp-kpi {
         background: rgba(15,23,42,0.86);
         border: 1px solid rgba(148,163,184,0.15);
         border-radius: 12px;
         padding: 0.85rem 0.95rem;
+        min-width: 0;
     }
     .pp-kpi-label {
         font-size: 0.72rem;
@@ -292,6 +303,30 @@ def _format_healing_card_html(idx: int, h: Any, *, handoff_to: int | None = None
         f'<br>{html.escape(str(h.recovery_evidence))}</div>'
     )
     return card_html, before_html, after_html
+
+
+def _format_hn_pulse_html(pulse_items: list[dict[str, Any]]) -> str:
+    """Return escaped compact HTML list for live Produck MCP Hacker News pulse items."""
+    rows: list[str] = []
+    for item in pulse_items[:6]:
+        title = html.escape(str(item.get("title") or ""))
+        raw_url = str(item.get("url") or "")
+        safe_url = html.escape(raw_url, quote=True) if raw_url.startswith(("http://", "https://")) else "#"
+        score = int(item.get("score") or 0)
+        scope = str(item.get("match_scope") or "ecosystem")
+        terms = html.escape(", ".join(str(t) for t in (item.get("matched_terms") or [])))
+        badge = (
+            '<span class="pp-badge pp-badge-warn">Package/CVE Match</span>'
+            if scope == "specific"
+            else '<span class="pp-badge">Ecosystem Chatter</span>'
+        )
+        rows.append(
+            f'<div style="margin:0.28rem 0; font-size:0.84rem;">'
+            f'{badge} <a href="{safe_url}" target="_blank" rel="noopener noreferrer">{title}</a> '
+            f'<span style="color:#94A3B8; font-size:0.74rem;">({score} pts · matched: {terms})</span>'
+            f'</div>'
+        )
+    return '<div class="pp-card pp-card-heal">' + "".join(rows) + '</div>'
 
 
 def _format_execute_card_html(sample: dict[str, Any]) -> str:
@@ -508,6 +543,13 @@ with t_triage:
         f'<div class="pp-card pp-card-heal">{_md_inline_to_html(report.executive_brief)}</div>',
         unsafe_allow_html=True,
     )
+    if report.hn_security_pulse:
+        specific_n = sum(1 for item in report.hn_security_pulse if item.get("match_scope") == "specific")
+        st.markdown(
+            f"##### Live Hacker News Pulse *(via `produck_mcp` · {specific_n} package/CVE match(es), "
+            f"{len(report.hn_security_pulse) - specific_n} ecosystem)*"
+        )
+        st.markdown(_format_hn_pulse_html(report.hn_security_pulse), unsafe_allow_html=True)
 
     if report.findings:
         # Interactive Plotly Exploitability Matrix: CVSS vs EPSS
@@ -586,12 +628,16 @@ with t_triage:
         st.markdown("#### Prioritized Advisories")
         filter_mode = st.radio(
             "Filter advisories",
-            options=["All", "CISA KEV Only", "High EPSS (≥15%)", "Patch Ready", "Via produck_mcp"],
+            options=["All", "Direct", "Transitive", "CISA KEV Only", "High EPSS (≥15%)", "Patch Ready", "Via produck_mcp"],
             horizontal=True,
             label_visibility="collapsed",
         )
         filtered_findings = report.findings
-        if filter_mode == "CISA KEV Only":
+        if filter_mode == "Direct":
+            filtered_findings = [f for f in report.findings if f.dependency_scope == "direct"]
+        elif filter_mode == "Transitive":
+            filtered_findings = [f for f in report.findings if f.dependency_scope == "transitive"]
+        elif filter_mode == "CISA KEV Only":
             filtered_findings = [f for f in report.findings if f.in_cisa_kev]
         elif filter_mode == "High EPSS (≥15%)":
             filtered_findings = [f for f in report.findings if (f.epss_score or 0.0) >= 0.15]
@@ -612,6 +658,11 @@ with t_triage:
                 if "osv_produck_mcp" in f.sources_used
                 else '<span class="pp-badge">🌐 direct_public_api</span>'
             )
+            scope_pill = (
+                f'<span class="pp-badge pp-badge-warn">transitive (via {html.escape(", ".join(f.pulled_in_by[:2]))})</span>'
+                if f.dependency_scope == "transitive"
+                else '<span class="pp-badge">direct</span>'
+            )
             epss_str = f"{(f.epss_score * 100):.2f}%" if f.epss_score is not None else "n/a"
             fix_str = f"{f.minimal_safe_version} ({f.bump_type})" if f.minimal_safe_version else "no fix listed"
             links = []
@@ -627,7 +678,7 @@ with t_triage:
             card_html = (
                 f'<div class="pp-card {card_cls}">'
                 f'<b>{html.escape(cid)}</b> · <code>{html.escape(f.package_name)}=={html.escape(f.installed_version or "?")}</code> &nbsp;'
-                f'{kev_pill} {mcp_pill} '
+                f'{kev_pill} {mcp_pill} {scope_pill} '
                 f'<span class="pp-badge">{html.escape(f.severity_label)} ({html.escape(str(f.cvss_score or "?"))})</span> '
                 f'<span class="pp-badge pp-badge-warn">EPSS {html.escape(epss_str)}</span> '
                 f'<span class="pp-badge pp-badge-ok">Fix → {html.escape(fix_str)}</span> '
@@ -645,6 +696,12 @@ with t_triage:
 # ── Tab 2: Blast Radius & Minimal Diff ───────────────────────────────────────
 with t_blast:
     st.markdown("#### 3-Tier Dependency Blast-Radius Graph *(via deps.dev v3 + NetworkX)*")
+    st.caption(
+        f"Transitive scan coverage: **{report.transitive_scanned_count} of {report.transitive_total_discovered}** "
+        f"unique versioned transitive dependencies scanned (cap={report.transitive_scan_cap}, shared dependencies prioritized; "
+        f"**{report.transitive_findings_count}** transitive advisory(ies) found). "
+        "*Resolved from live `deps.dev` snapshot — verify against local lockfile (`package-lock.json` / `poetry.lock`).*"
+    )
     if report.graph_nodes:
         vuln_only = st.toggle("Show vulnerable exposure paths only", value=False)
         plot_nodes = (
@@ -843,7 +900,31 @@ with t_blast:
                     width="stretch",
                 )
     else:
-        st.info("No automatic version bump computed (either zero findings or advisories lack fixed versions).")
+        st.info("No automatic version bump computed (either zero direct findings or advisories lack fixed versions).")
+
+    trans_findings = [f for f in report.findings if f.dependency_scope == "transitive"]
+    if trans_findings:
+        st.markdown("#### Transitive Risk Watch *(Never Auto-Patched Directly in Manifest)*")
+        st.caption(
+            "These advisories affect transitive packages resolved from `deps.dev`. Update the direct parent package "
+            "or pin a verified override in your lockfile — PatchProof intentionally excludes them from `.patch` diffs."
+        )
+        t_df = pd.DataFrame(
+            [
+                {
+                    "Transitive Package": f.package_name,
+                    "Resolved Version": f.installed_version or "?",
+                    "Advisory": f.cve_ids[0] if f.cve_ids else f.osv_id,
+                    "Pulled In By": ", ".join(f.pulled_in_by),
+                    "KEV?": "YES" if f.in_cisa_kev else "No",
+                    "EPSS": f"{f.epss_score:.2%}" if f.epss_score is not None else "n/a",
+                    "Advisory Fix": f.minimal_safe_version or "no fix listed",
+                    "Channel": "osv_produck_mcp" if "osv_produck_mcp" in f.sources_used else "direct_public_api",
+                }
+                for f in trans_findings[:25]
+            ]
+        )
+        st.dataframe(t_df, width="stretch", hide_index=True)
 
 # ── Tab 3: Self-Healing Lab ──────────────────────────────────────────────────
 with t_heal:

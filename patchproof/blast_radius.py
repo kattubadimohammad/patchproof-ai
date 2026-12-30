@@ -16,75 +16,92 @@ def build_blast_radius(
     """Build real directed dependency graph and attach exposure paths to each finding."""
     G = nx.DiGraph()
     vuln_packages = {f.package_name.lower() for f in findings}
-    direct_roots = [d.canonical_name or d.name for d in dependencies]
+    direct_root_keys = {(d.canonical_name or d.name).lower() for d in dependencies}
 
     root_app = "your-app"
     G.add_node(root_app, kind="app", label="Your Manifest", vulnerable=False)
 
+    # First register ALL direct dependencies so manifest canonical casing always wins for display labels
     for dep in dependencies:
         pkg_label = dep.canonical_name or dep.name
-        is_vuln = pkg_label.lower() in vuln_packages or dep.name.lower() in vuln_packages
+        pkg_key = pkg_label.lower()
+        is_vuln = pkg_key in vuln_packages or dep.name.lower() in vuln_packages
         G.add_node(
-            pkg_label,
+            pkg_key,
             kind="direct",
+            label=pkg_label,
             version=dep.version or "",
             ecosystem=dep.ecosystem,
             vulnerable=is_vuln,
         )
-        G.add_edge(root_app, pkg_label, relation="declares")
+        G.add_edge(root_app, pkg_key, relation="declares")
 
-        gdata = raw_graphs.get(pkg_label.lower()) or raw_graphs.get(dep.name.lower()) or {}
+    for dep in dependencies:
+        pkg_label = dep.canonical_name or dep.name
+        pkg_key = pkg_label.lower()
+        gdata = raw_graphs.get(pkg_key) or raw_graphs.get(dep.name.lower()) or {}
         nodes_list = gdata.get("nodes", [])
         edges_list = gdata.get("edges", [])
 
-        idx_to_name: dict[int, str] = {}
+        idx_to_key: dict[int, str] = {}
         for idx, node in enumerate(nodes_list):
             vk = node.get("versionKey", {})
-            n_name = str(vk.get("name", ""))
-            n_ver = str(vk.get("version", ""))
+            n_name = str(vk.get("name", "")).strip()
+            n_ver = str(vk.get("version", "")).strip()
             if not n_name:
                 continue
-            idx_to_name[idx] = n_name
-            if n_name not in G:
+            n_key = n_name.lower()
+            idx_to_key[idx] = n_key
+            if n_key not in G:
                 G.add_node(
-                    n_name,
+                    n_key,
                     kind="transitive",
+                    label=n_name,
                     version=n_ver,
                     ecosystem=dep.ecosystem,
-                    vulnerable=n_name.lower() in vuln_packages,
+                    vulnerable=n_key in vuln_packages,
                 )
-            elif n_name.lower() in vuln_packages:
-                G.nodes[n_name]["vulnerable"] = True
+            else:
+                if n_key in vuln_packages:
+                    G.nodes[n_key]["vulnerable"] = True
+                if not G.nodes[n_key].get("version") and n_ver:
+                    G.nodes[n_key]["version"] = n_ver
+                # Keep direct manifest label; otherwise preserve mixed-case display if current is all lowercase
+                cur_label = str(G.nodes[n_key].get("label") or n_key)
+                if G.nodes[n_key].get("kind") != "direct" and cur_label == cur_label.lower() and n_name != n_name.lower():
+                    G.nodes[n_key]["label"] = n_name
 
         # Add capped real transitive edges (keeps interactive graph crisp and readable)
         for edge in edges_list[:120]:
-            src = idx_to_name.get(edge.get("fromNode"))
-            dst = idx_to_name.get(edge.get("toNode"))
+            src = idx_to_key.get(edge.get("fromNode"))
+            dst = idx_to_key.get(edge.get("toNode"))
             if src and dst and src != dst:
                 G.add_edge(src, dst, relation=str(edge.get("requirement", "depends_on")))
+
+    def _display(node_key: str) -> str:
+        if node_key == root_app:
+            return root_app
+        return str(G.nodes[node_key].get("label") or node_key) if node_key in G else node_key
 
     # Reverse lookup: how many nodes depend on / are exposed by each vulnerable package
     rev_G = G.reverse(copy=False)
     for finding in findings:
-        target = next(
-            (n for n in G.nodes if n.lower() == finding.package_name.lower()),
-            finding.package_name,
-        )
+        target = finding.package_name.lower()
         if target in G:
             # Upstream dependents (who pulls this in) + downstream subtree
             ancestors = nx.ancestors(G, target) - {root_app}
             descendants = nx.descendants(G, target)
-            finding.blast_radius_count = max(1, len(ancestors) + len(descendants) + (1 if target in direct_roots else 0))
+            finding.blast_radius_count = max(1, len(ancestors) + len(descendants) + (1 if target in direct_root_keys else 0))
             try:
                 path = nx.shortest_path(G, root_app, target)
-                finding.exposure_paths = [" → ".join(path)]
+                finding.exposure_paths = [" → ".join(_display(x) for x in path)]
             except nx.NetworkXNoPath:
-                finding.exposure_paths = [f"{root_app} → {target}"]
+                finding.exposure_paths = [f"{root_app} → {_display(target)}"]
             # Also capture up to 2 reverse-dependent examples
             if ancestors and len(finding.exposure_paths) < 3:
                 for anc in sorted(ancestors)[:2]:
                     if anc in rev_G:
-                        finding.exposure_paths.append(f"via {anc} → {target}")
+                        finding.exposure_paths.append(f"via {_display(anc)} → {_display(target)}")
         else:
             finding.blast_radius_count = 1
             finding.exposure_paths = [f"{root_app} → {finding.package_name}"]
@@ -155,7 +172,7 @@ def build_blast_radius(
         out_nodes.append(
             {
                 "id": n,
-                "label": n,
+                "label": str(attrs.get("label") or n),
                 "kind": attrs.get("kind", "transitive"),
                 "version": attrs.get("version", ""),
                 "vulnerable": is_vuln,

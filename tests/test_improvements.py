@@ -150,8 +150,51 @@ def test_hierarchical_blast_radius_layout_and_metadata():
     nmap = {n["id"]: n for n in nodes}
     assert nmap["your-app"]["x"] == 0.0
     assert nmap["flask"]["x"] == 1.0
-    assert nmap["Werkzeug"]["x"] >= 2.0
-    assert nmap["Werkzeug"]["kev"] is True
-    assert nmap["Werkzeug"]["epss"] == 0.42
-    assert nmap["Werkzeug"]["vuln_count"] == 1
+    assert nmap["werkzeug"]["x"] >= 2.0
+    assert nmap["werkzeug"]["label"] == "Werkzeug"
+    assert nmap["werkzeug"]["kev"] is True
+    assert nmap["werkzeug"]["epss"] == 0.42
+    assert nmap["werkzeug"]["vuln_count"] == 1
     assert any(e.vulnerable for e in edges)
+
+
+def test_blast_radius_deduplicates_case_variant_packages():
+    """Direct 'Werkzeug' and deps.dev lowercase 'werkzeug' must collapse into ONE graph node."""
+    deps = [
+        DependencyItem(raw_line="Werkzeug==2.2.2", name="Werkzeug", canonical_name="Werkzeug", ecosystem="PyPI", version="2.2.2"),
+        DependencyItem(raw_line="flask==2.2.2", name="flask", canonical_name="flask", ecosystem="PyPI", version="2.2.2"),
+    ]
+    raw_graphs = {
+        "flask": {
+            "nodes": [
+                {"versionKey": {"name": "flask", "version": "2.2.2"}},
+                {"versionKey": {"name": "werkzeug", "version": "2.2.2"}},
+                {"versionKey": {"name": "markupsafe", "version": "2.1.1"}},
+            ],
+            "edges": [
+                {"fromNode": 0, "toNode": 1, "requirement": ">=2.2.2"},
+                {"fromNode": 1, "toNode": 2, "requirement": ">=2.1.0"},
+            ],
+        }
+    }
+    findings = [
+        VulnerabilityFinding(
+            osv_id="GHSA-werk",
+            cve_ids=["CVE-2023-46136"],
+            package_name="Werkzeug",
+            ecosystem="PyPI",
+            installed_version="2.2.2",
+        )
+    ]
+    nodes, edges = build_blast_radius(deps, raw_graphs, findings)
+    werk_nodes = [n for n in nodes if n["id"].lower() == "werkzeug"]
+    assert len(werk_nodes) == 1
+    assert werk_nodes[0]["id"] == "werkzeug"
+    assert werk_nodes[0]["label"] == "Werkzeug"  # preserves direct manifest casing
+    assert werk_nodes[0]["kind"] == "direct"
+    assert werk_nodes[0]["vulnerable"] is True
+    # Edge from flask -> werkzeug preserved AND transitive edge werkzeug -> markupsafe preserved!
+    assert any(e.source == "flask" and e.target == "werkzeug" for e in edges)
+    assert any(e.source == "werkzeug" and e.target == "markupsafe" for e in edges)
+    assert findings[0].exposure_paths[0] == "your-app → Werkzeug"
+    assert findings[0].blast_radius_count >= 2

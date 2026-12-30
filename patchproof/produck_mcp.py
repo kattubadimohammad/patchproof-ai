@@ -68,17 +68,27 @@ def extract_tool_payload(rpc_response: dict[str, Any]) -> Any:
 class ProduckMCPClient:
     """Streamable HTTP client speaking MCP JSON-RPC 2.0 to https://agentic.tryproduck.com/mcp."""
 
-    def __init__(self, settings: Settings, ledger: AuditLedger | None = None, timeout: float = 45.0) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        ledger: AuditLedger | None = None,
+        timeout: float = 45.0,
+        retry_backoff_s: float = 0.6,
+        max_transient_retries: int = 1,
+    ) -> None:
         self.url = settings.produck_mcp_url
         self.rest_url = settings.produck_rest_url.rstrip("/")
         self.api_key = settings.produck_api_key
         self.ledger = ledger
+        self.retry_backoff_s = max(0.0, retry_backoff_s)
+        self.max_transient_retries = max(0, max_transient_retries)
         self.session_id: str | None = None
         self.tools: list[dict[str, Any]] = []
         self.tool_names: list[str] = []
         self.connected = False
         self.status_message = "not_connected"
         self._req_id = 0
+        self._last_retry_of_seq: int | None = None
         self._client = httpx.Client(timeout=timeout)
 
     def _headers(self) -> dict[str, str]:
@@ -92,12 +102,24 @@ class ProduckMCPClient:
             h["Mcp-Session-Id"] = self.session_id
         return h
 
+    @staticmethod
+    def _is_transient_http(status_code: int) -> bool:
+        return status_code in (429, 500, 502, 503, 504)
+
+    def _retry_delay(self, resp: httpx.Response | None = None) -> float:
+        if resp is not None:
+            ra = resp.headers.get("retry-after", "").strip()
+            if ra.isdigit():
+                return min(2.0, max(0.0, float(ra)))
+        return self.retry_backoff_s
+
     def _rpc(
         self,
         method: str,
         params: dict[str, Any] | None = None,
         *,
         is_notification: bool = False,
+        allow_retry: bool | None = None,
     ) -> tuple[int, dict[str, Any], float]:
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if not is_notification:
@@ -106,15 +128,70 @@ class ProduckMCPClient:
         if params is not None:
             payload["params"] = params
 
-        t0 = time.perf_counter()
-        resp = self._client.post(self.url, json=payload, headers=self._headers())
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-        sid = resp.headers.get("mcp-session-id")
-        if sid:
-            self.session_id = sid
-        if is_notification and resp.status_code in (200, 202, 204):
-            return resp.status_code, {"ok": True}, latency_ms
-        return resp.status_code, _parse_mcp_body(resp), latency_ms
+        can_retry = (not is_notification) if allow_retry is None else (allow_retry and not is_notification)
+        max_attempts = (self.max_transient_retries + 1) if can_retry else 1
+        self._last_retry_of_seq = None
+        cur_retry_of: int | None = None
+        total_latency_ms = 0.0
+        action_label = f"mcp.rpc:{method}"
+        if isinstance(params, dict) and params.get("name"):
+            action_label = f"mcp.rpc:{params['name']}"
+
+        for attempt in range(max_attempts):
+            t0 = time.perf_counter()
+            try:
+                resp = self._client.post(self.url, json=payload, headers=self._headers())
+                lat = (time.perf_counter() - t0) * 1000.0
+                total_latency_ms += lat
+                sid = resp.headers.get("mcp-session-id")
+                if sid:
+                    self.session_id = sid
+                if attempt + 1 < max_attempts and self._is_transient_http(resp.status_code):
+                    if self.ledger:
+                        rec = self.ledger.record(
+                            action=action_label,
+                            channel="produck_mcp",
+                            provider="produck",
+                            request_summary=f"POST {self.url} {method} id={payload.get('id')}",
+                            status="error",
+                            http_status=resp.status_code,
+                            latency_ms=lat,
+                            response_summary=f"Transient HTTP {resp.status_code}; retrying once",
+                            retry_of_seq=cur_retry_of,
+                        )
+                        cur_retry_of = rec.seq
+                        self._last_retry_of_seq = rec.seq
+                    delay = self._retry_delay(resp)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                if is_notification and resp.status_code in (200, 202, 204):
+                    return resp.status_code, {"ok": True}, total_latency_ms
+                return resp.status_code, _parse_mcp_body(resp), total_latency_ms
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError, httpx.TransportError) as exc:
+                lat = (time.perf_counter() - t0) * 1000.0
+                total_latency_ms += lat
+                if self.ledger:
+                    rec = self.ledger.record(
+                        action=action_label,
+                        channel="produck_mcp",
+                        provider="produck",
+                        request_summary=f"POST {self.url} {method} id={payload.get('id')}",
+                        status="error",
+                        http_status=None,
+                        latency_ms=lat,
+                        response_summary=f"{type(exc).__name__}: {exc}",
+                        retry_of_seq=cur_retry_of,
+                    )
+                    cur_retry_of = rec.seq
+                    self._last_retry_of_seq = rec.seq
+                if attempt + 1 < max_attempts:
+                    if self.retry_backoff_s > 0:
+                        time.sleep(self.retry_backoff_s)
+                    continue
+                raise
+
+        raise RuntimeError("Exhausted MCP RPC retry loop without returning")
 
     def connect(self) -> tuple[bool, str]:
         if not self.api_key:
@@ -141,6 +218,7 @@ class ProduckMCPClient:
                     http_status=st,
                     latency_ms=lat,
                     response_summary=json.dumps(data)[:350],
+                    retry_of_seq=self._last_retry_of_seq,
                 )
             if st != 200 or "error" in data:
                 self.connected = False
@@ -163,6 +241,7 @@ class ProduckMCPClient:
                     http_status=t_st,
                     latency_ms=t_lat,
                     response_summary=f"tools={self.tool_names}",
+                    retry_of_seq=self._last_retry_of_seq,
                 )
 
             if t_st == 200 and ("search" in self.tool_names and "execute" in self.tool_names):
@@ -192,6 +271,7 @@ class ProduckMCPClient:
         if not self.connected:
             raise RuntimeError(self.status_message or "Produck MCP not connected")
         st, data, lat = self._rpc("tools/call", {"name": "search", "arguments": {"code": code}})
+        rpc_retry = self._last_retry_of_seq
         try:
             payload = extract_tool_payload(data)
             status = "ok"
@@ -207,6 +287,7 @@ class ProduckMCPClient:
                     http_status=st,
                     latency_ms=lat,
                     response_summary=str(exc),
+                    retry_of_seq=rpc_retry,
                 )
             raise
         if self.ledger:
@@ -219,6 +300,7 @@ class ProduckMCPClient:
                 http_status=st,
                 latency_ms=lat,
                 response_summary=summary,
+                retry_of_seq=rpc_retry,
             )
         return payload, lat, st
 
@@ -227,6 +309,7 @@ class ProduckMCPClient:
         if not self.connected:
             raise RuntimeError(self.status_message or "Produck MCP not connected")
         st, data, lat = self._rpc("tools/call", {"name": "execute", "arguments": {"code": code}})
+        effective_retry = retry_of_seq if retry_of_seq is not None else self._last_retry_of_seq
         try:
             payload = extract_tool_payload(data)
             summary = json.dumps(payload)[:400] if not isinstance(payload, str) else payload[:400]
@@ -241,7 +324,7 @@ class ProduckMCPClient:
                     http_status=st,
                     latency_ms=lat,
                     response_summary=str(exc),
-                    retry_of_seq=retry_of_seq,
+                    retry_of_seq=effective_retry,
                 )
             raise
         if self.ledger:
@@ -254,7 +337,7 @@ class ProduckMCPClient:
                 http_status=st,
                 latency_ms=lat,
                 response_summary=summary,
-                retry_of_seq=retry_of_seq,
+                retry_of_seq=effective_retry,
             )
         return payload, lat, st
 
@@ -448,6 +531,7 @@ class ProduckMCPClient:
                 http_status=upstream_status,
                 latency_ms=float(out.get("latency_ms") or lat),
                 response_summary=json.dumps(out)[:400],
+                retry_of_seq=self._last_retry_of_seq,
             )
             receipt_seq = rec.seq
         return out, code, receipt_seq

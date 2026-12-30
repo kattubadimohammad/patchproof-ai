@@ -15,6 +15,9 @@ def _deterministic_brief(
     findings: list[VulnerabilityFinding],
     remediations: list[RemediationAction],
     healing_count: int,
+    *,
+    hn_specific_count: int = 0,
+    transitive_count: int = 0,
 ) -> str:
     if not findings:
         return (
@@ -25,8 +28,9 @@ def _deterministic_brief(
     high_epss = [f for f in findings if (f.epss_score or 0.0) >= 0.15]
     kev_verb = "is" if len(kev_hits) == 1 else "are"
     epss_verb = "carries" if len(high_epss) == 1 else "carry"
+    scope_note = f" (including **{transitive_count}** transitive)" if transitive_count else ""
     lines = [
-        f"**Triage Verdict:** Out of **{len(findings)}** live advisory matches, "
+        f"**Triage Verdict:** Out of **{len(findings)}** live advisory matches{scope_note}, "
         f"**{len(kev_hits)}** {kev_verb} confirmed actively exploited in CISA KEV and "
         f"**{len(high_epss)}** {epss_verb} EPSS ≥ 15%."
     ]
@@ -46,6 +50,8 @@ def _deterministic_brief(
             lines.append(f"**Open Unfixed Risk:** {details}. Do not treat these packages as 100% cleared yet.")
     else:
         lines.append("**Immediate Action:** Inspect upstream advisories for packages lacking a published fixed version.")
+    if hn_specific_count:
+        lines.append(f"**Community Signal:** **{hn_specific_count}** live Hacker News story(ies) matched specific scanned package(s)/CVE(s).")
     if healing_count:
         lines.append(f"**Resilience:** Recovered automatically from **{healing_count}** real runtime mismatch(es) / error(s).")
     lines.append("*Generated deterministically from verified API outputs (no LLM key configured).*")
@@ -58,10 +64,20 @@ def generate_executive_brief(
     findings: list[VulnerabilityFinding],
     remediations: list[RemediationAction],
     healing_count: int,
+    *,
+    hn_security_pulse: list[dict] | None = None,
 ) -> tuple[str, str]:
     """Return (markdown_brief, provider_label)."""
+    hn_specific_count = sum(1 for item in (hn_security_pulse or []) if item.get("match_scope") == "specific")
+    transitive_count = sum(1 for f in findings if getattr(f, "dependency_scope", "direct") == "transitive")
     if not findings:
-        return _deterministic_brief(findings, remediations, healing_count), "deterministic"
+        return (
+            _deterministic_brief(
+                findings, remediations, healing_count,
+                hn_specific_count=hn_specific_count, transitive_count=transitive_count,
+            ),
+            "deterministic",
+        )
 
     # Compact factual context only — zero hallucination room
     summary_payload = {
@@ -164,4 +180,10 @@ def generate_executive_brief(
                 response_summary=str(exc),
             )
 
-    return _deterministic_brief(findings, remediations, healing_count), "deterministic"
+    return (
+        _deterministic_brief(
+            findings, remediations, healing_count,
+            hn_specific_count=hn_specific_count, transitive_count=transitive_count,
+        ),
+        "deterministic",
+    )

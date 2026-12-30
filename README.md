@@ -8,10 +8,10 @@ Built solo for **Produck Quackathon 2026** — ₹0 budget, Python + Streamlit +
 ## Why PatchProof AI?
 Traditional scanners (`pip-audit`, `npm audit`) dump dozens of undifferentiated advisories. **PatchProof AI** turns noisy manifests into verified, minimal action:
 
-1. **Dynamic discovery & multi-service execution via Produck MCP:** Uses `search({ code })` and `execute({ code })` (~1,000 tokens for 2 tools instead of loading **1,277** security/dev routes) to discover and invoke `osv`, `github`, and chained 2-route `hackernews` workflows.
-2. **Real exploitability triage:** Cross-correlates every advisory against live **CISA KEV** (active exploitation) and **FIRST EPSS** (exploit probability).
-3. **3-tier transitive blast-radius graph:** Maps `Manifest → Direct → Transitive` exposure paths using live **deps.dev v3** edges (`NetworkX` + `Plotly`).
-4. **Multi-advisory interval solver:** Evaluates **all** OSV `[introduced, fixed)` / `[introduced, last_affected]` ranges against authoritative **PyPI / npm** releases (skipping prereleases such as PEP 440 `5.4b1`), prefers same-major fixes, flags **unfixed advisories**, and explains *which* blocking CVE forces any major upgrade.
+1. **Dynamic discovery & multi-service execution via Produck MCP:** Uses `search({ code })` and `execute({ code })` (~1,000 tokens for 2 tools instead of loading **1,277** security/dev routes) to discover and invoke `osv`, `github`, and chained 2-route `hackernews` workflows, with bounded single-retry resilience on transient timeouts, `429`, and `5xx` errors (preserving JSON-RPC IDs and `retry_of_seq` receipt lineage; never retrying permanent `4xx` errors or notifications).
+2. **Real exploitability triage & Live Hacker News Pulse:** Cross-correlates every advisory against live **CISA KEV** (active exploitation) and **FIRST EPSS** (exploit probability). Uses dynamic package/CVE keywords via Produck MCP `hackernews` to capture live stories, distinguishing **package/CVE-specific matches** (attached only to relevant findings with URL deduplication) from **ecosystem chatter**.
+3. **3-tier transitive blast-radius graph & bounded transitive scanning:** Maps `Manifest → Direct → Transitive` exposure paths using live **deps.dev v3** edges (`NetworkX` + `Plotly`) with case-insensitive node normalization (e.g., `Werkzeug` and `werkzeug` collapse into one node) and responsive `6 / 3 / 2`-column KPI cards. Scans up to **12** unique versioned transitive dependencies (prioritizing shared dependencies) via Produck MCP `osv` batching (or `osv_direct_fallback`).
+4. **Multi-advisory interval solver & direct/transitive separation:** Evaluates **all** OSV `[introduced, fixed)` / `[introduced, last_affected]` ranges against authoritative **PyPI / npm** releases (skipping prereleases such as PEP 440 `5.4b1`), prefers same-major fixes, flags **unfixed advisories**, and explains *which* blocking CVE forces any major upgrade. Direct manifest `.patch` edits apply **only** to `direct` dependencies; transitive-only findings appear separately in **Transitive Risk Watch** so PatchProof never emits invalid manifest patches.
 5. **Upstream release notes & breaking-change signals:** Fetches latest GitHub release notes (with automatic `/tags?per_page=1` fallback for tag-only repos) and flags breaking-change indicators.
 6. **Organic self-healing loop:** Detects and recovers from real `VERSION_NOT_IN_RELEASES` (`PIL==9.0.0 → pillow`), `DEPRECATED_STUB_PACKAGE` (`sklearn → scikit-learn`), `HTTP_404_NOT_FOUND` (`cv2`, `yaml`), GitHub shared-IP `HTTP_403_RATE_LIMIT`, GitHub `404` tag fallbacks, and transient `429`/`5xx`/network timeouts.
 7. **Tamper-evident audit ledger:** Every call logs a sanitized, **SHA-256 hash-linked JSONL receipt** with `retry_of_seq` lineage and an in-app tamper-detection verifier.
@@ -51,11 +51,13 @@ Zero mock responses. Zero fabricated advisories or execution traces.
 | Metric | Python (`requirements.txt` preset) | Node.js (`package.json` preset) |
 |---|---|---|
 | Dependencies analyzed | `9` (PyPI, incl. messy aliases) | `7` (npm, incl. `optionalDependencies`) |
-| Advisories via `osv_produck_mcp` | `103` (`100%` via Produck MCP) | `79` (`100%` via Produck MCP) |
+| Advisories via `osv_produck_mcp` | `103` (`103` direct, `0` transitive) | `83` (`79` direct + **`4` transitive**: `body-parser` ×3, `cookie` ×1 via `express`) |
+| Transitive dependencies scanned | `11/11` (cap=`12`, `deps.dev` snapshot) | `12/67` (cap=`12`, shared-first, `deps.dev` snapshot) |
+| Produck MCP calls | `12` | `11` |
 | CISA KEV / High EPSS (≥15%) | `1` (`pillow CVE-2023-4863`) / `2` | `0` / `2` |
-| Key solver verdicts | `pillow 9.0.0→13.0.0` (flags unfixed `CVE-2026-137940`, `last_affected=13.0.0`); `PyYAML 5.3.1→5.4` (stable); `cryptography` tag fallback `51.0.1` | `tar 6.1.0→8.2.1` (`41/41`, blocker `CVE-2026-161970`); `axios 0.21.1→0.36.0` (`25/25`, stays on `0.x`); `lodash 4.17.15→4.18.0` (`5/5`, blocker `CVE-2026-4800`) |
+| Key solver verdicts | `pillow 9.0.0→13.0.0` (flags unfixed `CVE-2026-137940`, `last_affected=13.0.0`); `PyYAML 5.3.1→5.4` (stable); `cryptography` tag fallback `51.0.1` | `tar 6.1.0→8.2.1` (`41/41`, blocker `CVE-2026-161970`); `axios 0.21.1→0.36.0` (`25/25`, stays on `0.x`); `lodash 4.17.15→4.18.0` (`5/5`, blocker `CVE-2026-4800`); transitive findings excluded from `.patch` diff |
 | Self-healing recoveries | `7/8` (`#6` handed off to `#7` `/tags` fallback) | `0`–`3/3` (depending on live GitHub IP rate limit) |
-| Receipt chain | `48` SHA-256 receipts (`INTACT ✓`, `0` secrets) | `34–37` SHA-256 receipts (`INTACT ✓`, `0` secrets) |
+| Receipt chain | `50` SHA-256 receipts (`INTACT ✓`, `0` secrets) | `40` SHA-256 receipts (`INTACT ✓`, `0` secrets) |
 
 ---
 
@@ -94,7 +96,8 @@ pytest -v
 - **GitHub shared-IP rate limits:** Unauthenticated calls routed via Produck's shared egress IP can return `HTTP 403`; PatchProof records the `403` honestly and falls back via `direct_public_api`.
 - **Tag-only repositories:** Repos without GitHub Releases (e.g., `pyca/cryptography`) recover via `/tags?per_page=1`, leaving release-note bodies empty (`MODERATE` risk for major bumps).
 - **Release-note check scope:** Inspects the top 3 remediated packages per scan to stay within free-tier rate limits.
-- **No lockfile resolution yet:** Analyzes declared manifest versions (`requirements.txt`, `package.json`, `pyproject.toml`) rather than full `package-lock.json` / `poetry.lock` overrides.
+- **Bounded transitive snapshot scanning:** Transitive scanning resolves dependencies from live **`deps.dev` snapshots** rather than your actual local lockfile (`package-lock.json` / `poetry.lock`), and scans at most **12** selected unique versioned transitive dependencies per run (shared dependencies prioritized). Unscanned transitive dependencies must **not** be treated as vulnerability-free.
+- **No lockfile overrides yet:** Direct manifest `.patch` diffs update declared manifest lines only (`requirements.txt`, `package.json`, `pyproject.toml`); transitive-only findings require updating the direct parent package or pinning an override in your lockfile.
 - **LLM brief mode:** Optional `GEMINI_API_KEY` / `GROQ_API_KEY` integration is implemented in `patchproof/llm_brief.py`; default runs use factual deterministic synthesis when no LLM key is set.
 - **Narrow viewport metrics:** Below ~900px width with the sidebar open, Streamlit's 4-column metric row can clip labels slightly (desktop `1280px+` renders cleanly).
 - **Windows pytest exit notice:** `pyreadline3` emits a harmless `Console.__del__` `OSError` after tests pass.
