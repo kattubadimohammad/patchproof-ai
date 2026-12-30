@@ -8,22 +8,25 @@ from typing import Any
 from patchproof.models import DependencyItem, Ecosystem
 
 REQ_LINE_RE = re.compile(
-    r"^\s*([A-Za-z0-9@][A-Za-z0-9._\-/]*)(?:\[[^\]]*\])?\s*(==|===|~=|>=|<=|!=|>|<)?\s*([A-Za-z0-9.*+\-_]+)?"
+    r"^\s*([A-Za-z0-9@][A-Za-z0-9._\-/]*)(?:\[[^\]]*\])?\s*(===|==|~=|>=|<=|!=|>|<)?\s*([A-Za-z0-9.*+\-_]+)?"
 )
 CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.I)
 REPO_RE = re.compile(r"(?:https?://github\.com/)?([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+?)(?:\.git|/)?$")
 
 
+_EXACT_NPM_VER_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.\-]+)?)$")
+
+
 def clean_npm_version(spec: str) -> str | None:
+    """Return an exact pinned npm semver version ONLY; return None for any range or exclusion."""
     if not spec:
         return None
     s = spec.strip()
     if s in ("*", "latest", "next") or s.startswith(("workspace:", "file:", "git+", "http")):
         return None
-    # Handle OR ranges like "1.2.0 || 2.0.0" -> pick lowest concrete floor for conservative vulnerability check
-    if "||" in s:
-        s = s.split("||", 1)[0].strip()
-    m = re.search(r"(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.\-]+)?|\d+\.\d+)", s)
+    if any(tok in s for tok in ("||", "^", "~", ">", "<", "x", "X", "*", " ")):
+        return None
+    m = _EXACT_NPM_VER_RE.match(s)
     return m.group(1) if m else None
 
 
@@ -44,14 +47,28 @@ def parse_requirements_txt(text: str) -> list[DependencyItem]:
         if key in seen:
             continue
         seen.add(key)
-        clean_ver = ver.strip() if ver and op in ("==", "===", "~=", ">=", "<=") else ver
+        spec_str = f"{op}{ver}" if (op and ver) else ""
+        if ver and op in ("==", "===") and not ver.endswith(".*"):
+            clean_ver: str | None = ver.strip()
+            is_exact = True
+            note = ""
+        elif spec_str:
+            clean_ver = None
+            is_exact = False
+            note = f"Unresolved non-exact constraint '{spec_str}'; pin with '==' or provide a lockfile."
+        else:
+            clean_ver = None
+            is_exact = False
+            note = f"Unpinned dependency '{name}'; no exact version specified."
         items.append(
             DependencyItem(
                 raw_line=raw.strip(),
                 name=name,
                 ecosystem="PyPI",
                 version=clean_ver,
-                specifier=f"{op}{ver}" if (op and ver) else "",
+                specifier=spec_str,
+                version_is_exact=is_exact,
+                constraint_note=note,
             )
         )
     return items
@@ -77,17 +94,29 @@ def parse_package_json(text: str) -> list[DependencyItem]:
             if key in seen:
                 continue
             seen.add(key)
+            exact_ver = clean_npm_version(spec)
+            is_exact = exact_ver is not None
+            note = (
+                ""
+                if is_exact
+                else f"Unresolved non-exact npm constraint '{spec}'; pin exact semver or provide package-lock.json."
+            )
             items.append(
                 DependencyItem(
                     raw_line=f'"{pkg}": "{spec}"',
                     name=pkg,
                     ecosystem="npm",
-                    version=clean_npm_version(spec),
+                    version=exact_ver,
                     specifier=spec,
+                    version_is_exact=is_exact,
+                    constraint_note=note,
                     source=source_label,
                 )
             )
     return items
+
+
+_EXACT_POETRY_VER_RE = re.compile(r"^\d+(?:\.\d+)*(?:[A-Za-z0-9.+\-]+)?$")
 
 
 def parse_pyproject_toml(text: str) -> list[DependencyItem]:
@@ -104,18 +133,64 @@ def parse_pyproject_toml(text: str) -> list[DependencyItem]:
         for vals in opt_deps.values():
             if isinstance(vals, list):
                 lines.extend(str(d) for d in vals)
+
+    items = parse_requirements_txt("\n".join(lines))
+    seen = {d.name.lower() for d in items}
+
     poetry_deps = data.get("tool", {}).get("poetry", {}).get("dependencies", {})
     if isinstance(poetry_deps, dict):
         for name, spec in poetry_deps.items():
-            if name.lower() == "python":
+            key = name.lower()
+            if key == "python" or key in seen:
                 continue
+            seen.add(key)
+            raw_spec: str | None = None
             if isinstance(spec, str):
-                ver = spec.lstrip("^~")
-                lines.append(f"{name}=={ver}" if re.match(r"^\d", ver) else name)
+                raw_spec = spec.strip()
             elif isinstance(spec, dict) and isinstance(spec.get("version"), str):
-                ver = spec["version"].lstrip("^~")
-                lines.append(f"{name}=={ver}" if re.match(r"^\d", ver) else name)
-    return parse_requirements_txt("\n".join(lines))
+                raw_spec = spec["version"].strip()
+
+            if raw_spec is not None:
+                m_eq = re.match(r"^(===|==)\s*([A-Za-z0-9.*+\-_]+)$", raw_spec)
+                if m_eq and not m_eq.group(2).endswith(".*"):
+                    clean_ver: str | None = m_eq.group(2)
+                    is_exact = True
+                    note = ""
+                elif _EXACT_POETRY_VER_RE.match(raw_spec) and not raw_spec.endswith(".*") and "*" not in raw_spec:
+                    clean_ver = raw_spec
+                    is_exact = True
+                    note = ""
+                else:
+                    clean_ver = None
+                    is_exact = False
+                    note = (
+                        f"Unresolved non-exact Poetry constraint '{raw_spec}'; "
+                        "pin exact version or provide poetry.lock."
+                    )
+                items.append(
+                    DependencyItem(
+                        raw_line=f'{name} = "{raw_spec}"',
+                        name=name,
+                        ecosystem="PyPI",
+                        version=clean_ver,
+                        specifier=raw_spec,
+                        version_is_exact=is_exact,
+                        constraint_note=note,
+                    )
+                )
+            else:
+                items.append(
+                    DependencyItem(
+                        raw_line=name,
+                        name=name,
+                        ecosystem="PyPI",
+                        version=None,
+                        specifier="",
+                        version_is_exact=False,
+                        constraint_note=f"Unpinned Poetry dependency '{name}'; no exact version specified.",
+                    )
+                )
+    return items
 
 
 def detect_and_parse(raw_text: str, filename: str = "") -> tuple[str, Ecosystem, list[DependencyItem], list[str]]:

@@ -38,8 +38,15 @@ def test_parse_package_json():
     assert itype == "package.json"
     assert eco == "npm"
     assert deps[0].name == "lodash"
-    assert deps[0].version == "4.17.15"
+    assert deps[0].version is None
+    assert deps[0].specifier == "^4.17.15"
+    assert deps[0].version_is_exact is False
+    assert deps[1].version is None
+    assert deps[1].specifier == "~1.2.3"
+    assert deps[1].version_is_exact is False
     assert deps[2].source == "dev"
+    assert deps[2].version == "29.0.0"
+    assert deps[2].version_is_exact is True
 
 
 def test_parse_github_repo():

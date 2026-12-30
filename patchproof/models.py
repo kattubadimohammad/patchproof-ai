@@ -21,6 +21,8 @@ class DependencyItem(BaseModel):
     ecosystem: Ecosystem
     version: str | None = None
     specifier: str = ""
+    version_is_exact: bool = True
+    constraint_note: str = ""
     canonical_name: str | None = None
     source: str = "direct"
 
@@ -62,6 +64,7 @@ class VulnerabilityFinding(BaseModel):
     summary: str = ""
     severity_label: str = "UNKNOWN"
     cvss_score: float | None = None
+    cvss_source: str = ""  # numeric | cvss_v3_vector | severity_estimate | ""
     in_cisa_kev: bool = False
     kev_date_added: str | None = None
     kev_ransomware_use: str | None = None

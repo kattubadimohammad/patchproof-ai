@@ -1,6 +1,7 @@
 """End-to-end PatchProof AI orchestration pipeline (100% real data, zero mocks)."""
 from __future__ import annotations
 
+import math
 import re
 import uuid
 from datetime import datetime, timezone
@@ -45,27 +46,102 @@ from patchproof.self_healing import (
 
 ProgressFn = Callable[[str, float], None]
 
-# CVSS base heuristic only when advisory omits numeric score
+# CVSS base heuristic ONLY when advisory provides neither numeric score nor CVSS v3.0/3.1 vector
 _SEVERITY_FALLBACK = {"CRITICAL": 9.3, "HIGH": 7.8, "MODERATE": 5.5, "MEDIUM": 5.5, "LOW": 3.1}
 
+_CVSS3_AV = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}
+_CVSS3_AC = {"L": 0.77, "H": 0.44}
+_CVSS3_PR_U = {"N": 0.85, "L": 0.62, "H": 0.27}
+_CVSS3_PR_C = {"N": 0.85, "L": 0.68, "H": 0.50}
+_CVSS3_UI = {"N": 0.85, "R": 0.62}
+_CVSS3_CIA = {"N": 0.0, "L": 0.22, "H": 0.56}
 
-def _extract_cvss_and_label(vuln: dict[str, Any]) -> tuple[float | None, str]:
+
+def _cvss3_roundup(val: float) -> float:
+    """FIRST.org CVSS v3.0 / v3.1 Roundup specification (ceil to nearest 0.1)."""
+    int_input = round(val * 100000)
+    if (int_input % 10000) == 0:
+        return int_input / 100000.0
+    return (math.floor(int_input / 10000) + 1) / 10.0
+
+
+def _compute_cvss3_base_score(vector: str) -> float | None:
+    """Compute base score from a CVSS:3.0/... or CVSS:3.1/... vector string.
+
+    Returns None for CVSS:4.0/... or incomplete/invalid vectors (never applies v3 math to v4).
+    """
+    v = vector.strip()
+    if not (v.startswith("CVSS:3.0/") or v.startswith("CVSS:3.1/")):
+        return None
+    parts: dict[str, str] = {}
+    for tok in v.split("/")[1:]:
+        if ":" in tok:
+            k, val = tok.split(":", 1)
+            parts[k.upper()] = val.upper()
+    required = ("AV", "AC", "PR", "UI", "S", "C", "I", "A")
+    if any(k not in parts for k in required):
+        return None
+    try:
+        scope = parts["S"]
+        if scope not in ("U", "C"):
+            return None
+        av = _CVSS3_AV[parts["AV"]]
+        ac = _CVSS3_AC[parts["AC"]]
+        pr = (_CVSS3_PR_U if scope == "U" else _CVSS3_PR_C)[parts["PR"]]
+        ui = _CVSS3_UI[parts["UI"]]
+        c = _CVSS3_CIA[parts["C"]]
+        i = _CVSS3_CIA[parts["I"]]
+        a = _CVSS3_CIA[parts["A"]]
+    except KeyError:
+        return None
+
+    iss = 1.0 - ((1.0 - c) * (1.0 - i) * (1.0 - a))
+    if scope == "U":
+        impact = 6.42 * iss
+    else:
+        impact = 7.52 * (iss - 0.029) - 3.25 * ((iss - 0.02) ** 15)
+    if impact <= 0:
+        return 0.0
+    exploitability = 8.22 * av * ac * pr * ui
+    if scope == "U":
+        base = min(impact + exploitability, 10.0)
+    else:
+        base = min(1.08 * (impact + exploitability), 10.0)
+    return _cvss3_roundup(base)
+
+
+def _extract_cvss_details(vuln: dict[str, Any]) -> tuple[float | None, str, str]:
+    """Return (score, severity_label, cvss_source).
+
+    Precedence: numeric score -> parsed CVSS v3.0/3.1 vector -> severity bucket estimate.
+    """
     db_spec = vuln.get("database_specific") or {}
     label = str(db_spec.get("severity") or "").upper()
     score: float | None = None
-    # Check numeric score in severity list or database_specific
+    cvss_source = ""
+
+    # 1. Explicit numeric cvss_score
     if isinstance(db_spec.get("cvss_score"), (int, float)):
         score = float(db_spec["cvss_score"])
-    for sev in vuln.get("severity", []) or []:
-        if not isinstance(sev, dict):
-            continue
-        raw_score = str(sev.get("score", ""))
-        # Sometimes OSV stores a vector string (CVSS:3.1/...) rather than a float
-        try:
-            score = float(raw_score)
-            break
-        except ValueError:
-            continue
+        cvss_source = "numeric"
+
+    # 2. Numeric or CVSS v3.0/3.1 vector in severity[]
+    if score is None:
+        for sev in vuln.get("severity", []) or []:
+            if not isinstance(sev, dict):
+                continue
+            raw_score = str(sev.get("score", "")).strip()
+            try:
+                score = float(raw_score)
+                cvss_source = "numeric"
+                break
+            except ValueError:
+                parsed = _compute_cvss3_base_score(raw_score)
+                if parsed is not None:
+                    score = parsed
+                    cvss_source = "cvss_v3_vector"
+                    break
+
     if not label and score is not None:
         if score >= 9.0:
             label = "CRITICAL"
@@ -75,9 +151,18 @@ def _extract_cvss_and_label(vuln: dict[str, Any]) -> tuple[float | None, str]:
             label = "MODERATE"
         else:
             label = "LOW"
+
+    # 3. Last-resort bucket estimate (clearly labeled, never disguised as measured CVSS)
     if score is None and label in _SEVERITY_FALLBACK:
         score = _SEVERITY_FALLBACK[label]
-    return score, label or "UNKNOWN"
+        cvss_source = "severity_estimate"
+
+    return score, label or "UNKNOWN", cvss_source
+
+
+def _extract_cvss_and_label(vuln: dict[str, Any]) -> tuple[float | None, str]:
+    score, label, _ = _extract_cvss_details(vuln)
+    return score, label
 
 
 def _extract_fixed_versions(vuln: dict[str, Any], package_name: str) -> list[str]:
@@ -322,7 +407,12 @@ def _dedupe_findings(findings: list[VulnerabilityFinding]) -> list[Vulnerability
                 seen_ivs.add(sig)
         existing.references = list(dict.fromkeys(existing.references + f.references))[:6]
         existing.sources_used = list(dict.fromkeys(existing.sources_used + f.sources_used))
-        if (f.cvss_score or 0.0) > (existing.cvss_score or 0.0):
+        # Preserve highest-trust CVSS source when deduplicating aliases
+        cvss_trust = {"numeric": 3, "cvss_v3_vector": 2, "severity_estimate": 1, "": 0}
+        if cvss_trust.get(f.cvss_source, 0) > cvss_trust.get(existing.cvss_source, 0):
+            existing.cvss_score = f.cvss_score
+            existing.cvss_source = f.cvss_source
+        elif f.cvss_source == existing.cvss_source and (f.cvss_score or 0.0) > (existing.cvss_score or 0.0):
             existing.cvss_score = f.cvss_score
         if sev_rank.get(f.severity_label, 0) > sev_rank.get(existing.severity_label, 0):
             existing.severity_label = f.severity_label
@@ -665,7 +755,7 @@ def run_patchproof(
                 seen_osv_keys.add(dedupe_key)
                 aliases = [str(a) for a in (v.get("aliases") or [])]
                 cves = sorted({a.upper() for a in ([osv_id] + aliases) if a.upper().startswith("CVE-")})
-                cvss, sev_label = _extract_cvss_and_label(v)
+                cvss, sev_label, cvss_source = _extract_cvss_details(v)
                 intervals = extract_affected_intervals(v, pkg_label)
                 fixed = _extract_fixed_versions(v, pkg_label)
                 min_fix, bump = pick_minimal_fixed_version(inst_ver, fixed, intervals=intervals)
@@ -683,6 +773,7 @@ def run_patchproof(
                         summary=summary,
                         severity_label=sev_label,
                         cvss_score=cvss,
+                        cvss_source=cvss_source,
                         fixed_versions=fixed,
                         affected_ranges=intervals,
                         minimal_safe_version=min_fix,
@@ -698,16 +789,25 @@ def run_patchproof(
             return added
 
         # ── Step 6: Vulnerability Discovery via Produck MCP execute({ code }) ─
+        # NEVER query OSV using excluded or assumed non-exact boundary versions.
+        exact_deps = [d for d in report.dependencies if d.version_is_exact and d.version]
+        unresolved_deps = [d for d in report.dependencies if not (d.version_is_exact and d.version)]
+        for ud in unresolved_deps:
+            note = (ud.constraint_note or "non-exact version constraint").rstrip(".")
+            report.warnings.append(
+                f"Skipped OSV exact-version scan for '{ud.raw_line}' — {note}."
+            )
+
         _safe_progress(progress_cb, "Executing batched OSV vulnerability queries via Produck MCP...", 0.52)
         osv_handled_via_produck = False
-        if connected and report.dependencies:
+        if connected and exact_deps:
             osv_queries = [
                 {
                     "package": dep.canonical_name or dep.name,
                     "ecosystem": dep.ecosystem,
                     "version": dep.version,
                 }
-                for dep in report.dependencies
+                for dep in exact_deps
             ]
             try:
                 batch_results, batch_samples = produck.execute_osv_batch(
@@ -781,8 +881,8 @@ def run_patchproof(
                     )
                 )
 
-        if not osv_handled_via_produck:
-            for dep in report.dependencies:
+        if not osv_handled_via_produck and exact_deps:
+            for dep in exact_deps:
                 query_pkg = dep.canonical_name or dep.name
                 query_ver = dep.version
                 osv_st, osv_data = enrichers.osv_query(query_pkg, dep.ecosystem, query_ver)

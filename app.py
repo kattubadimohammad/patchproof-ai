@@ -675,11 +675,16 @@ with t_triage:
             summary_safe = html.escape(f.summary or "No summary returned by advisory.")
             path_safe = html.escape(f.exposure_paths[0] if f.exposure_paths else f.package_name)
             sources_safe = html.escape(", ".join(f.sources_used))
+            cvss_txt = (
+                f"~{f.cvss_score} est."
+                if f.cvss_source == "severity_estimate" and f.cvss_score is not None
+                else str(f.cvss_score if f.cvss_score is not None else "?")
+            )
             card_html = (
                 f'<div class="pp-card {card_cls}">'
                 f'<b>{html.escape(cid)}</b> · <code>{html.escape(f.package_name)}=={html.escape(f.installed_version or "?")}</code> &nbsp;'
                 f'{kev_pill} {mcp_pill} {scope_pill} '
-                f'<span class="pp-badge">{html.escape(f.severity_label)} ({html.escape(str(f.cvss_score or "?"))})</span> '
+                f'<span class="pp-badge">{html.escape(f.severity_label)} ({html.escape(cvss_txt)})</span> '
                 f'<span class="pp-badge pp-badge-warn">EPSS {html.escape(epss_str)}</span> '
                 f'<span class="pp-badge pp-badge-ok">Fix → {html.escape(fix_str)}</span> '
                 f'<span class="pp-badge">Blast: {f.blast_radius_count}</span>'

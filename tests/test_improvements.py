@@ -81,10 +81,12 @@ def test_github_latest_tag_fallback_parses_and_links_retry():
     enrichers.close()
 
 
-def test_package_json_optional_scoped_or_range_and_diff():
-    assert clean_npm_version("1.2.0 || 2.0.0") == "1.2.0"
-    assert clean_npm_version("^4.17.15") == "4.17.15"
+def test_package_json_optional_scoped_and_range_rejection():
+    assert clean_npm_version("1.2.0 || 2.0.0") is None
+    assert clean_npm_version("^4.17.15") is None
+    assert clean_npm_version("~7.12.0") is None
     assert clean_npm_version("workspace:*") is None
+    assert clean_npm_version("4.17.15") == "4.17.15"
 
     manifest = json.dumps(
         {
@@ -99,14 +101,31 @@ def test_package_json_optional_scoped_or_range_and_diff():
     assert eco == "npm"
     by_name = {d.name: d for d in deps}
     assert by_name["tar"].source == "optional"
-    assert by_name["@babel/core"].version == "7.12.0"
+    assert by_name["tar"].version == "6.1.0"
+    assert by_name["tar"].version_is_exact is True
+    assert by_name["lodash"].version is None
+    assert by_name["lodash"].specifier == "^4.17.15"
+    assert by_name["lodash"].version_is_exact is False
+    assert by_name["@babel/core"].version is None
+    assert by_name["@babel/core"].specifier == "~7.12.0"
+    assert by_name["@babel/core"].version_is_exact is False
 
+
+def test_package_json_diff_preserves_range_prefix_and_exact_pin():
+    manifest = json.dumps(
+        {
+            "name": "svc",
+            "dependencies": {"lodash": "^4.17.15"},
+            "optionalDependencies": {"tar": "6.1.0"},
+        },
+        indent=2,
+    )
     rems = [
         RemediationAction(package_name="lodash", ecosystem="npm", from_version="4.17.15", to_version="4.17.21", bump_type="patch"),
         RemediationAction(package_name="tar", ecosystem="npm", from_version="6.1.0", to_version="6.2.1", bump_type="minor"),
     ]
     diff = generate_unified_diff(manifest, "package.json", rems)
-    assert '+    "lodash": "^4.17.21",' in diff  # caret preserved
+    assert '+    "lodash": "^4.17.21"' in diff  # caret preserved
     assert '+    "tar": "6.2.1"' in diff  # exact pin preserved
 
 
